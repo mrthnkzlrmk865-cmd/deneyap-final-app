@@ -11,5 +11,19 @@ sürdürülebilirlik kriterlerine göre puanlayan, katkı yapanları **ödüllen
 | [docs/03-teknik-mimari.md](docs/03-teknik-mimari.md) | Yazılım dili, mimari, veritabanı, API, puan algoritması, yol haritası |
 | [docs/04-acik-sorular.md](docs/04-acik-sorular.md) | Kodlamaya geçmeden önce takımın karar vermesi gerekenler |
 
+## MVP'yi çalıştırma
+```bash
+cd backend
+pip install -r requirements.txt
+uvicorn app.main:app --reload      # http://localhost:8000  (web arayüzü + API, /docs: Swagger)
+python -m pytest -q                # testler
+```
+Varsayılan veritabanı SQLite'tır. PostgreSQL için `DATABASE_URL` ortam değişkenini verin.
+
+## Yapı
+- `backend/app` — FastAPI: kriterler (`criteria.py`), skor motoru (`scoring.py`), XP/rozet (`gamification.py`), API (`main.py`)
+- `frontend/` — Leaflet haritalı PWA (vanilla JS), API ile aynı sunucudan servis edilir
+- `docs/` — tasarım belgeleri
+
 ## Durum
-Aşama 1: Fikrin netleştirilmesi (belgeler). Aşama 2: Kodlama (onaydan sonra).
+Aşama 1: Fikir/belgeler ✅ · Aşama 2: MVP (harita, nesne ekleme, anket, skor, XP/rozet, liderlik) ✅ · Sıradaki: bkz. docs/03 yol haritası (v2).
