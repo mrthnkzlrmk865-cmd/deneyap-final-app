@@ -8,10 +8,14 @@ import 'package:latlong2/latlong.dart';
 
 import 'criteria.dart';
 import 'device.dart';
+import 'package:app_links/app_links.dart';
+
+import 'bin_screen.dart';
 import 'community.dart';
 import 'eco_screens.dart';
 import 'location_picker.dart';
 import 'place_screen.dart';
+import 'qr.dart';
 import 'recycling.dart';
 import 'reports.dart';
 import 'models.dart';
@@ -70,10 +74,11 @@ class _HomePageState extends State<HomePage> {
   bool _showPoints = true;
   bool _showReports = true;
 
-  // firebase
   List<Place> _places = [];
   Map<String, List<Review>> _reviewsByPlace = {};
   List<SharedReport> _sharedReports = [];
+  List<Bin> _bins = [];
+  List<BinReport> _binReports = [];
   final List<StreamSubscription<dynamic>> _subs = [];
 
   @override
@@ -103,6 +108,9 @@ class _HomePageState extends State<HomePage> {
       setState(() => _reviewsByPlace = m);
     }, onError: (_) {}));
     _subs.add(c.reports().listen((v) => setState(() => _sharedReports = v), onError: (_) {}));
+    _subs.add(c.bins().listen((v) => setState(() => _bins = v), onError: (_) {}));
+    _subs.add(c.recentBinReports().listen((v) => setState(() => _binReports = v), onError: (_) {}));
+    _listenLinks();
     if (c.nickname.isEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) askNickname(context);
@@ -112,12 +120,160 @@ class _HomePageState extends State<HomePage> {
 
   Map<String, PlaceSummary> get _summaries => {for (final p in _places) p.id: summarize(_reviewsByPlace[p.id] ?? const [])};
 
-  Future<void> _openPlace(Place p) => Navigator.of(context).push<void>(MaterialPageRoute(
+  Future<void> _openPlace(Place p, {bool viaQr = false}) => Navigator.of(context).push<void>(MaterialPageRoute(
         builder: (_) => PlaceScreen(
           place: p,
+          viaQr: viaQr,
           openDetailedEvaluation: (o) => Navigator.of(context).push<CityObject>(MaterialPageRoute(builder: (_) => EvaluationScreen(object: o))),
         ),
       ));
+
+  void _listenLinks() {
+    try {
+      final links = AppLinks();
+      links.getInitialLink().then((u) {
+        final t = QrTarget.parse(u?.toString());
+        if (t != null) WidgetsBinding.instance.addPostFrameCallback((_) => _handleQr(t));
+      }).catchError((_) {});
+      _subs.add(links.uriLinkStream.listen((u) {
+        final t = QrTarget.parse(u.toString());
+        if (t != null) _handleQr(t);
+      }, onError: (_) {}));
+    } catch (_) {}
+  }
+
+  Future<void> _scanQr() async {
+    final t = await Navigator.of(context).push<QrTarget>(MaterialPageRoute(builder: (_) => const QrScanScreen()));
+    if (t != null && mounted) await _handleQr(t);
+  }
+
+  Future<void> _handleQr(QrTarget t) async {
+    if (!mounted) return;
+    if (t.isBin) {
+      BinInfo? info;
+      var canRegister = false;
+      for (final b in _bins) {
+        if (b.id == t.id) info = BinInfo(id: b.id, name: b.name, kind: b.kind, lat: b.lat, lon: b.lon);
+      }
+      for (final p in _points) {
+        if (info == null && p.id == t.id) info = BinInfo(id: p.id, name: p.name, kind: 'karma', lat: p.lat, lon: p.lon);
+      }
+      if (info == null && Community.instance.ready) {
+        try {
+          final b = await Community.instance.getBin(t.id);
+          if (b != null) info = BinInfo(id: b.id, name: b.name, kind: b.kind, lat: b.lat, lon: b.lon);
+        } catch (_) {}
+      }
+      if (info == null) {
+        info = BinInfo(id: t.id, name: t.name.isEmpty ? 'Geri dönüşüm kutusu' : t.name, kind: t.kind.isEmpty ? 'karma' : t.kind);
+        canRegister = Community.instance.ready;
+      }
+      if (!mounted) return;
+      await Navigator.of(context).push<void>(MaterialPageRoute(builder: (_) => BinScreen(bin: info!, canRegister: canRegister)));
+      return;
+    }
+    Place? place;
+    for (final p in _places) {
+      if (p.id == t.id) place = p;
+    }
+    if (place == null && Community.instance.ready) {
+      try {
+        place = await Community.instance.getPlace(t.id);
+      } catch (_) {}
+    }
+    if (place == null) {
+      place = await _registerPlaceFromQr(t);
+      if (place == null) return;
+    }
+    if (mounted) await _openPlace(place, viaQr: true);
+  }
+
+  Future<Place?> _registerPlaceFromQr(QrTarget t) async {
+    if (!Community.instance.ready) {
+      _snack('Bu mekân için internet bağlantısı gerekli.');
+      return null;
+    }
+    final name = t.name.isEmpty ? 'Mekân' : t.name;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(name),
+        content: const Text('Bu mekân henüz haritada yok. Şu an mekândaysan konumunla kaydedelim mi?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Vazgeç')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Kaydet')),
+        ],
+      ),
+    );
+    if (ok != true) return null;
+    try {
+      final pos = await getCurrentPosition();
+      await Community.instance.publishPlace(id: t.id, name: name, type: 'business', lat: pos.latitude, lon: pos.longitude);
+      return Place(id: t.id, name: name, type: 'business', lat: pos.latitude, lon: pos.longitude, createdBy: Community.instance.uid ?? '');
+    } catch (e) {
+      _snack('Kaydedilemedi: ${e.toString().replaceFirst('Exception: ', '')}');
+      return null;
+    }
+  }
+
+  Map<String, BinStatus> get _binStatuses {
+    final byBin = <String, List<BinReport>>{};
+    for (final r in _binReports) {
+      byBin.putIfAbsent(r.binId, () => []).add(r);
+    }
+    return {for (final e in byBin.entries) e.key: binStatus(e.value)};
+  }
+
+  Future<void> _openBin(Bin b) => Navigator.of(context)
+      .push<void>(MaterialPageRoute(builder: (_) => BinScreen(bin: BinInfo(id: b.id, name: b.name, kind: b.kind, lat: b.lat, lon: b.lon))));
+
+  Future<void> _openQrLabels() => Navigator.of(context).push<void>(MaterialPageRoute(
+        builder: (_) => QrLabelsScreen(bins: _bins, places: _places, onAddBin: _addDemoBin),
+      ));
+
+  Future<void> _addDemoBin(BuildContext ctx) async {
+    if (!Community.instance.ready) {
+      _snack('Kutu eklemek için internet bağlantısı gerekli.');
+      return;
+    }
+    final name = TextEditingController();
+    var kind = 'cam';
+    final ok = await showDialog<bool>(
+      context: ctx,
+      builder: (dctx) => StatefulBuilder(
+        builder: (dctx, setD) => AlertDialog(
+          title: const Text('Demo kutu ekle'),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(controller: name, maxLength: 80, decoration: const InputDecoration(labelText: 'Kutunun adı', hintText: 'Örn. Okul bahçesi cam kumbarası')),
+            DropdownButton<String>(
+              value: kind,
+              isExpanded: true,
+              items: [for (final e in binKinds.entries) DropdownMenuItem(value: e.key, child: Text(e.value.label))],
+              onChanged: (v) => setD(() => kind = v ?? kind),
+            ),
+          ]),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dctx, false), child: const Text('Vazgeç')),
+            FilledButton(onPressed: () => Navigator.pop(dctx, true), child: const Text('Konumu seç')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true || !ctx.mounted) return;
+    final at = await pickLocationOnMap(ctx, initial: _position);
+    if (at == null) return;
+    final id = 'kutu-${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}';
+    final title = name.text.trim().isEmpty ? binKindOf(kind).label : name.text.trim();
+    try {
+      await Community.instance.addBin(id: id, name: title, kind: kind, lat: at.latitude, lon: at.longitude);
+      if (!ctx.mounted) return;
+      Navigator.of(ctx).pushReplacement(MaterialPageRoute<void>(
+        builder: (_) => QrLabelScreen(target: QrTarget(type: 'kutu', id: id, name: title, kind: kind), title: title, subtitle: binKindOf(kind).label),
+      ));
+    } catch (e) {
+      _snack('Kutu eklenemedi: ${e.toString().replaceFirst('Exception: ', '')}');
+    }
+  }
 
   Future<void> _share(CityObject o, {String comment = ''}) async {
     final c = Community.instance;
@@ -149,7 +305,6 @@ class _HomePageState extends State<HomePage> {
       _pointsFetchedAt = cached.fetchedAt;
       _loading = false;
     });
-    // 7 günden eskiyse güncelle
     final old = cached.fetchedAt == null || DateTime.now().difference(cached.fetchedAt!).inDays >= 7;
     if (old) _refreshPoints(silent: cached.points.isNotEmpty);
   }
@@ -441,6 +596,7 @@ class _HomePageState extends State<HomePage> {
         actions: [
           if (_tab == 0)
             IconButton(tooltip: 'Katmanlar', onPressed: _openLayers, icon: const Icon(Icons.layers_outlined)),
+          IconButton(tooltip: 'QR okut', onPressed: _scanQr, icon: const Icon(Icons.qr_code_scanner)),
           IconButton(tooltip: 'Konumumu bul', onPressed: _refreshLocation, icon: const Icon(Icons.my_location)),
         ],
       ),
@@ -459,6 +615,9 @@ class _HomePageState extends State<HomePage> {
                       ? _sharedReports.where((x) => !_reports.any((r) => r.id == x.id)).toList()
                       : const [],
                   onSharedReportTap: _showSharedReport,
+                  bins: _showPoints ? _bins : const [],
+                  binStatuses: _binStatuses,
+                  onBinTap: _openBin,
                   points: _showPoints ? _points : const [],
                   reports: _showReports ? _reports : const [],
                   position: _position,
@@ -479,10 +638,14 @@ class _HomePageState extends State<HomePage> {
                   onDeleteReport: _deleteReport,
                 ),
                 StatisticsPage(objects: _objects, reportCount: _reports.length, pointCount: _points.length),
-                ProfilePage(objects: _objects, onEditNickname: () async {
-                  await askNickname(context);
-                  if (mounted) setState(() {});
-                }),
+                ProfilePage(
+                  objects: _objects,
+                  onEditNickname: () async {
+                    await askNickname(context);
+                    if (mounted) setState(() {});
+                  },
+                  onOpenQrLabels: _openQrLabels,
+                ),
               ],
             ),
       bottomNavigationBar: NavigationBar(
@@ -509,6 +672,9 @@ class ExploreMapPage extends StatelessWidget {
     this.onPlaceTap,
     this.sharedReports = const [],
     this.onSharedReportTap,
+    this.bins = const [],
+    this.binStatuses = const {},
+    this.onBinTap,
     required this.points,
     required this.reports,
     required this.position,
@@ -529,6 +695,9 @@ class ExploreMapPage extends StatelessWidget {
   final ValueChanged<Place>? onPlaceTap;
   final List<SharedReport> sharedReports;
   final ValueChanged<SharedReport>? onSharedReportTap;
+  final List<Bin> bins;
+  final Map<String, BinStatus> binStatuses;
+  final ValueChanged<Bin>? onBinTap;
   final List<RecyclePoint> points;
   final List<Report> reports;
   final LatLng? position;
@@ -554,6 +723,22 @@ class ExploreMapPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final binMarkers = [
+      for (final b in bins)
+        Marker(
+          point: LatLng(b.lat, b.lon),
+          width: 34,
+          height: 34,
+          child: GestureDetector(
+            onTap: () => onBinTap?.call(b),
+            child: _dot(
+              color: [const Color(0xFF2E7D32), const Color(0xFFF9A825), const Color(0xFFC62828)][binStatuses[b.id]?.level ?? 0],
+              icon: binKindOf(b.kind).icon,
+              size: 16,
+            ),
+          ),
+        ),
+    ];
     final pointMarkers = [
       for (final p in points)
         Marker(
@@ -636,6 +821,7 @@ class ExploreMapPage extends StatelessWidget {
             userAgentPackageName: 'org.yesilizankara.app',
           ),
           MarkerLayer(markers: pointMarkers),
+          MarkerLayer(markers: binMarkers),
           MarkerLayer(markers: sharedReportMarkers),
           MarkerLayer(markers: reportMarkers),
           MarkerLayer(markers: objectMarkers),
@@ -818,9 +1004,10 @@ class StatisticsPage extends StatelessWidget {
 }
 
 class ProfilePage extends StatelessWidget {
-  const ProfilePage({super.key, required this.objects, this.onEditNickname});
+  const ProfilePage({super.key, required this.objects, this.onEditNickname, this.onOpenQrLabels});
   final List<CityObject> objects;
   final VoidCallback? onEditNickname;
+  final VoidCallback? onOpenQrLabels;
 
   @override
   Widget build(BuildContext context) {
@@ -839,12 +1026,29 @@ class ProfilePage extends StatelessWidget {
       if (onEditNickname != null)
         Center(child: TextButton.icon(onPressed: onEditNickname, icon: const Icon(Icons.edit_outlined, size: 18), label: const Text('Takma adı değiştir'))),
       const SizedBox(height: 20),
+      if (Community.instance.ready)
+        StreamBuilder<int>(
+          stream: Community.instance.myGreenPoints(),
+          builder: (context, snap) => StatCard(label: 'Yeşil puanın', value: '${snap.data ?? 0}', icon: Icons.eco),
+        ),
+      if (Community.instance.ready) const SizedBox(height: 8),
+      if (onOpenQrLabels != null)
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.qr_code_2, color: brandGreen),
+            title: const Text('QR etiketleri'),
+            subtitle: const Text('Kutular ve mekânlar için QR göster, demo kutu ekle'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: onOpenQrLabels,
+          ),
+        ),
+      const SizedBox(height: 8),
       StatCard(label: 'Eklediğiniz nesneler', value: '${objects.length}', icon: Icons.add_location_alt_outlined),
       const SizedBox(height: 8),
       StatCard(label: 'Değerlendirmesi tamamlanan', value: '$answered', icon: Icons.verified_outlined),
       const SizedBox(height: 20),
       const ListTile(leading: Icon(Icons.shield_outlined), title: Text('Gizlilik'), subtitle: Text('Konum yalnızca siz istediğinizde alınır. Paylaştığınız değerlendirme, yorum ve bildirimler takma adınızla herkese görünür; fotoğraflar telefonda kalır, paylaşılmaz.')),
-      const ListTile(leading: Icon(Icons.info_outline), title: Text('Prototip hakkında'), subtitle: Text('Puanlar kullanıcı öz değerlendirmesidir; resmî sertifika veya uzman onayı anlamına gelmez.')),
+      const ListTile(leading: Icon(Icons.info_outline), title: Text('Hakkında'), subtitle: Text('Puanlar kullanıcı öz değerlendirmesidir; resmî sertifika veya uzman onayı anlamına gelmez.')),
     ]);
   }
 }

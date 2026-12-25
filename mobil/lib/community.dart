@@ -1,4 +1,3 @@
-// Firebase: giriş, yerler, yorumlar, bildirimler
 import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -16,7 +15,6 @@ class QuickQuestion {
   final String badge;
 }
 
-// Kafe hızlı kontrol soruları
 const List<QuickQuestion> quickQuestions = [
   QuickQuestion('own_cup', '☕', 'Kendi bardağını/kabını getirene indirim veya kabul var mı?', 'Kendi bardağın'),
   QuickQuestion('no_plastic', '🥤', 'Pipet ve plastik çatal-bıçak istenmeden verilmiyor mu?', 'Plastiksiz servis'),
@@ -26,7 +24,6 @@ const List<QuickQuestion> quickQuestions = [
   QuickQuestion('low_packaging', '🛍️', 'Paket servis az ambalajlı veya geri dönüştürülebilir mi?', 'Az ambalaj'),
 ];
 
-// evet oranı * 100, bilmiyorum (null) sayılmaz
 double? quickScore(Map<String, bool?> answers) {
   final known = answers.values.whereType<bool>().toList();
   if (known.isEmpty) return null;
@@ -53,7 +50,6 @@ class Place {
   final String createdBy;
   final String description;
 
-  // sadece konsoldan işaretleniyor
   final bool certified;
 
   factory Place.fromDoc(DocumentSnapshot<Map<String, dynamic>> d) {
@@ -82,17 +78,19 @@ class Review {
     this.quick = const {},
     this.answers = const {},
     this.createdAt,
+    this.verified = false,
   });
 
   final String placeId;
   final String uid;
   final String authorName;
-  final double score; // 0-100
-  final String mode; // quick / detailed
+  final double score;
+  final String mode;
   final String comment;
   final Map<String, bool?> quick;
   final Map<String, int?> answers;
   final DateTime? createdAt;
+  final bool verified;
 
   String get key => '${placeId}_$uid';
 
@@ -110,6 +108,7 @@ class Review {
       quick: q.map((k, v) => MapEntry(k.toString(), v is bool ? v : null)),
       answers: a.map((k, v) => MapEntry(k.toString(), v is num ? v.toInt() : null)),
       createdAt: (j['createdAt'] as Timestamp?)?.toDate(),
+      verified: (j['verified'] as bool?) ?? false,
     );
   }
 }
@@ -155,7 +154,6 @@ class SharedReport {
 
 const int hideAfterFlags = 3;
 
-// Yeşil Yıldız şartları
 const double starMinScore = 90;
 const int starMinReviews = 3;
 
@@ -201,7 +199,6 @@ class Community {
   FirebaseFirestore get _db => FirebaseFirestore.instance;
   String? get uid => ready ? FirebaseAuth.instance.currentUser?.uid : null;
 
-  // bağlanamazsa uygulama yerel modda devam ediyor
   Future<void> init() async {
     final prefs = await SharedPreferences.getInstance();
     nickname = prefs.getString(_nickKey) ?? '';
@@ -214,7 +211,6 @@ class Community {
     }
   }
 
-  // anonim giriş
   Future<String> ensureSignedIn() async {
     if (!ready) throw Exception('Bulut bağlantısı yok.');
     final auth = FirebaseAuth.instance;
@@ -253,7 +249,6 @@ class Community {
   Stream<List<SharedReport>> reports() =>
       _db.collection('reports').snapshots().map((s) => s.docs.map(SharedReport.fromDoc).toList());
 
-  // yorum sahibi uid -> bildirim sayısı
   Stream<Map<String, int>> flagCounts(String placeId) =>
       _db.collection('flags').where('placeId', isEqualTo: placeId).snapshots().map((s) {
         final m = <String, int>{};
@@ -288,7 +283,6 @@ class Community {
     });
   }
 
-  // her kullanıcının bir yerde tek yorumu var (doc id = uid)
   Future<void> saveReview({
     required String placeId,
     required double score,
@@ -296,9 +290,11 @@ class Community {
     String comment = '',
     Map<String, bool?> quick = const {},
     Map<String, int?> answers = const {},
+    bool verified = false,
   }) async {
     final me = await ensureSignedIn();
     await _db.collection('places').doc(placeId).collection('reviews').doc(me).set({
+      'verified': verified,
       'authorName': _author,
       'score': double.parse(score.clamp(0, 100).toStringAsFixed(1)),
       'mode': mode,
@@ -355,4 +351,151 @@ class Community {
     await ensureSignedIn();
     await _db.collection('reports').doc(id).delete();
   }
+
+  Stream<List<Bin>> bins() =>
+      _db.collection('bins').snapshots().map((s) => s.docs.map(Bin.fromDoc).toList());
+
+  Stream<List<BinReport>> recentBinReports() => _db
+      .collection('binReports')
+      .where('createdAt', isGreaterThan: Timestamp.fromDate(DateTime.now().subtract(const Duration(hours: 24))))
+      .snapshots()
+      .map((s) => s.docs.map(BinReport.fromDoc).toList());
+
+  Future<Bin?> getBin(String id) async {
+    final d = await _db.collection('bins').doc(id).get();
+    return d.exists ? Bin.fromDoc(d) : null;
+  }
+
+  Future<Place?> getPlace(String id) async {
+    final d = await _db.collection('places').doc(id).get();
+    return d.exists ? Place.fromDoc(d) : null;
+  }
+
+  Future<void> addBin({required String id, required String name, required String kind, required double lat, required double lon}) async {
+    final me = await ensureSignedIn();
+    await _db.collection('bins').doc(id).set({
+      'name': name.length > 80 ? name.substring(0, 80) : name,
+      'kind': kind,
+      'lat': lat,
+      'lon': lon,
+      'createdBy': me,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  Future<void> addBinReport(String binId, String status) async {
+    final me = await ensureSignedIn();
+    await _db.collection('binReports').add({
+      'binId': binId,
+      'status': status,
+      'createdBy': me,
+      'authorName': _author,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  Future<bool> addGreenAction({required String target, required String kind}) async {
+    final me = await ensureSignedIn();
+    final day = dayKey(DateTime.now());
+    final ref = _db.collection('greenActions').doc(greenActionId(target, me, kind, day));
+    try {
+      await ref.set({
+        'uid': me,
+        'target': target,
+        'kind': kind,
+        'points': greenPointsPerAction,
+        'day': day,
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+      return true;
+    } on FirebaseException catch (e) {
+      if (e.code == 'permission-denied') return false;
+      rethrow;
+    }
+  }
+
+  Stream<int> myGreenPoints() {
+    final me = uid;
+    if (me == null) return Stream.value(0);
+    return _db.collection('greenActions').where('uid', isEqualTo: me).snapshots().map(
+        (s) => s.docs.fold<int>(0, (t, d) => t + ((d.data()['points'] as num?)?.toInt() ?? 0)));
+  }
+}
+
+const int greenPointsPerAction = 10;
+
+int dayKey(DateTime t) {
+  final u = t.toUtc();
+  return u.year * 10000 + u.month * 100 + u.day;
+}
+
+String greenActionId(String target, String uid, String kind, int day) => '${target}_${uid}_${kind}_$day';
+
+class Bin {
+  Bin({required this.id, required this.name, required this.kind, required this.lat, required this.lon, this.createdBy = ''});
+  final String id;
+  final String name;
+  final String kind;
+  final double lat;
+  final double lon;
+  final String createdBy;
+
+  factory Bin.fromDoc(DocumentSnapshot<Map<String, dynamic>> d) {
+    final j = d.data() ?? {};
+    return Bin(
+      id: d.id,
+      name: (j['name'] as String?) ?? 'Kutu',
+      kind: (j['kind'] as String?) ?? 'karma',
+      lat: (j['lat'] as num?)?.toDouble() ?? 0,
+      lon: (j['lon'] as num?)?.toDouble() ?? 0,
+      createdBy: (j['createdBy'] as String?) ?? '',
+    );
+  }
+}
+
+class BinReport {
+  BinReport({required this.binId, required this.status, required this.createdAt, this.authorName = ''});
+  final String binId;
+  final String status;
+  final DateTime createdAt;
+  final String authorName;
+
+  factory BinReport.fromDoc(DocumentSnapshot<Map<String, dynamic>> d) {
+    final j = d.data() ?? {};
+    return BinReport(
+      binId: (j['binId'] as String?) ?? '',
+      status: (j['status'] as String?) ?? 'ok',
+      createdAt: (j['createdAt'] as Timestamp?)?.toDate() ?? DateTime.now(),
+      authorName: (j['authorName'] as String?) ?? '',
+    );
+  }
+}
+
+class BinStatus {
+  BinStatus({required this.full, required this.broken, required this.wrong, this.lastOk});
+  final int full;
+  final int broken;
+  final int wrong;
+  final DateTime? lastOk;
+
+  bool get isEmpty => full == 0 && broken == 0 && wrong == 0;
+
+  int get level => (full >= 2 || broken >= 1) ? 2 : (full == 1 || wrong >= 1) ? 1 : 0;
+}
+
+BinStatus binStatus(List<BinReport> reports, {DateTime? now}) {
+  final t = now ?? DateTime.now();
+  final recent = reports.where((r) => t.difference(r.createdAt).inHours < 24).toList()
+    ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+  DateTime? lastOk;
+  for (final r in recent) {
+    if (r.status == 'ok') lastOk = r.createdAt;
+  }
+  final after = recent.where((r) => lastOk == null || r.createdAt.isAfter(lastOk));
+  return BinStatus(
+    full: after.where((r) => r.status == 'full').length,
+    broken: after.where((r) => r.status == 'broken').length,
+    wrong: after.where((r) => r.status == 'wrong').length,
+    lastOk: lastOk,
+  );
 }
