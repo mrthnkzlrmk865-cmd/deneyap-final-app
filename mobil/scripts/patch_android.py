@@ -33,6 +33,7 @@ if 'android:scheme="yesiliz"' not in text:
     text = text.replace('        </activity>', deep_link + '        </activity>', 1)
 text = text.replace('android:label="yesil_iz_ankara"', 'android:label="Yeşil İz Ankara"')
 text = text.replace('android:label="Flutter Demo"', 'android:label="Yeşil İz Ankara"')
+text = text.replace('android:roundIcon="@mipmap/ic_launcher_round"', '')
 manifest.write_text(text, encoding='utf-8')
 
 import re
@@ -49,5 +50,12 @@ if icons.exists():
         target = Path('android/app/src/main/res') / folder.name
         target.mkdir(parents=True, exist_ok=True)
         shutil.copy(folder / 'ic_launcher.png', target / 'ic_launcher.png')
+    res = Path('android/app/src/main/res')
+    for xml in list(res.glob('mipmap-anydpi*/ic_launcher*.xml')):
+        xml.unlink()
+    for folder in res.glob('mipmap-*'):
+        for extra in ['ic_launcher_round.png', 'ic_launcher_foreground.png', 'ic_launcher_background.png']:
+            if (folder / extra).exists():
+                shutil.copy(icons / folder.name / 'ic_launcher.png', folder / extra) if (icons / folder.name).exists() else (folder / extra).unlink()
     print('Uygulama ikonu ayarlandı.')
 print('Android izinleri ve uygulama adı ayarlandı.')
