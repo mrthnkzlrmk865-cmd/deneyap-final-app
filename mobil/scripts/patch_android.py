@@ -44,7 +44,7 @@ for gradle in [Path('android/app/build.gradle.kts'), Path('android/app/build.gra
         gradle.write_text(g, encoding='utf-8')
         print('Paket adı: org.yesilizankara.app')
 import shutil
-icons = Path('assets/icon/android')
+icons = Path('assets/icon/launcher')
 if icons.exists():
     for folder in icons.iterdir():
         target = Path('android/app/src/main/res') / folder.name
