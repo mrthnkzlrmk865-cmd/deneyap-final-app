@@ -42,4 +42,12 @@ for gradle in [Path('android/app/build.gradle.kts'), Path('android/app/build.gra
         g = re.sub(r'applicationId\s*=?\s*"[^"]+"', 'applicationId = "org.yesilizankara.app"', g, count=1)
         gradle.write_text(g, encoding='utf-8')
         print('Paket adı: org.yesilizankara.app')
+import shutil
+icons = Path('assets/icon/android')
+if icons.exists():
+    for folder in icons.iterdir():
+        target = Path('android/app/src/main/res') / folder.name
+        target.mkdir(parents=True, exist_ok=True)
+        shutil.copy(folder / 'ic_launcher.png', target / 'ic_launcher.png')
+    print('Uygulama ikonu ayarlandı.')
 print('Android izinleri ve uygulama adı ayarlandı.')
